@@ -1,0 +1,49 @@
+{
+  "name": "mcp-interlock",
+  "version": "0.1.0",
+  "description": "A risk-aware proxy between any AI agent and any MCP server. Scores every tool call for risk and confidence, then allows it, holds it for a human, or blocks it.",
+  "main": "dist/src/index.js",
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "demo": "npm run build && node dist/demo/agent.js",
+    "eval": "npm run build && node dist/src/cli.js eval --out eval-report",
+    "start": "node dist/src/cli.js start",
+    "lab": "npm run build && node dist/lab/run.js"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "ai-agents",
+    "security",
+    "proxy",
+    "gateway",
+    "human-in-the-loop",
+    "guardrails"
+  ],
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  },
+  "type": "module",
+  "bin": {
+    "interlock": "dist/src/cli.js"
+  },
+  "types": "dist/src/index.d.ts",
+  "files": [
+    "dist/src",
+    "README.md",
+    "DESIGN.md",
+    "LICENSE",
+    "examples"
+  ],
+  "engines": {
+    "node": ">=20"
+  }
+}

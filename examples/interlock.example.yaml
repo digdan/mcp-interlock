@@ -1,0 +1,124 @@
+# mcp-interlock configuration reference.
+# Every key is optional; defaults are shown where they matter. ${VAR} and ${VAR:-default} read the environment.
+# Relative paths resolve from this file's folder.
+
+# enforce: act on decisions. shadow: score and audit everything, block nothing (start here on real traffic).
+mode: enforce
+
+server:
+  namespaceTools: true      # expose tools as <upstream>__<tool> so names never collide
+  separator: "__"
+
+# The real MCP servers. Credentials live here; the agent never sees them.
+upstreams:
+  - name: files
+    transport: stdio
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/srv/shared"]
+    env: {}                   # stdio servers get a minimal environment plus only what you list here
+    privateData: true         # results may contain private data (for the lethal-trifecta check)
+
+  - name: web
+    transport: http
+    url: https://mcp.example.com/mcp
+    headers: { Authorization: "Bearer ${WEB_MCP_TOKEN}" }
+    untrustedOutput: true     # pages are written by strangers: track what flows out of them
+    trustAnnotations: false   # don't let the server's readOnlyHint lower a tool's risk (default)
+    timeoutMs: 60000
+
+# Per-tool facts, by glob. Later entries win.
+tools:
+  "files__read_*": { impact: 0.1 }
+  "web__fetch": { untrustedOutput: true }
+  "files__delete_*": { class: destructive }
+  "*__admin_*": { hidden: true }       # never shown to agents
+
+# Who may connect. In stdio mode the caller is `stdioPrincipal`; over HTTP, the bearer token decides.
+stdioPrincipal: local
+principals:
+  - id: local
+  - id: support-bot
+    tokens: ["${SUPPORT_BOT_TOKEN}"]             # or tokenHashes: ["sha256:..."] (interlock hash-token)
+    allow: ["web__*", "files__read_*"]
+    deny: ["files__delete_*"]
+
+http: { host: 127.0.0.1, port: 8787, path: /mcp }   # used with `interlock start --http`
+
+admin:
+  enabled: true
+  host: 127.0.0.1
+  port: 8788
+  token: ${INTERLOCK_ADMIN_TOKEN:-}               # required if host is not loopback
+
+# Operator rules. `action` is hard (block > hold > allow). `signal` adds scored, calibrated evidence.
+rules:
+  - id: no-prod-deletes
+    match: { tool: "*delete*", args: { environment: "/prod/i" } }
+    action: block
+    reason: Agents never delete production resources.
+  - id: big-refunds
+    match: { tool: "*refund*", args: { amount: { gt: 500 } } }
+    action: hold
+    reason: Refunds over $500 need a person.
+  - id: preview-cleanup
+    match: { tool: "*delete_namespace", args: { namespace: "/^preview-pr-\\d+$/" } }
+    action: allow
+    reason: Preview environments are disposable.
+  - id: external-email
+    match: { tool: "*send_email", args: { to: { notMatches: "@yourco\\.com$" } } }
+    signal: { severity: 0.6, confidence: 0.4 }
+    reason: Email to an outside address.
+
+rateLimits:
+  - { id: per-principal, scope: principal, limit: 120, per: 1m }
+  - { id: destructive, scope: tool, match: "*delete*", limit: 10, per: 1m }
+
+idempotency:
+  autoWindowMs: 60000          # identical write calls within this window are treated as retries
+  explicitTtlMs: 86400000      # results kept for _meta["interlock/idempotency-key"] calls
+
+approvals:
+  waitMs: 30000                # how long a held call waits inline before returning "pending"
+  ttlMs: 3600000               # unanswered approvals expire after this
+  elicit: false                # true: also ask in the agent's own UI (MCP elicitation). Only for clients where a human sees it.
+  publicUrl: https://interlock.internal.example
+  webhook:
+    url: ${SLACK_WEBHOOK_URL:-}
+    format: slack              # or json
+
+audit:
+  path: ./interlock-audit.jsonl   # hash-chained; check with `interlock audit verify`
+  includeResults: false
+
+state:
+  path: ./interlock-state.json    # learned calibration and per-principal history
+
+risk:
+  thresholds:
+    risk: { mid: 0.4, high: 0.7 }
+    confidence: { mid: 0.35, high: 0.75 }
+  # matrix[risk band][confidence band] → decision
+  matrix:
+    high: { low: hold,  mid: hold,  high: block }
+    mid:  { low: allow, mid: hold,  high: hold }
+    low:  { low: allow, mid: allow, high: allow }
+  calibration:
+    priorStrength: 10          # how many labels a detector's prior is worth, globally
+    toolPriorStrength: 5       # ... and per tool
+    floor: 0.02
+    ceiling: 0.98
+  signals:                     # per-signal overrides
+    "behavior.novel_tool": { confidence: 0.1 }
+    "taint.injection_to_action": { minConfidence: 0.6 }   # can't be trained below this
+  detectors: { args: true, taint: true, behavior: true }
+  args:
+    productionPattern: "\\b(prod|production|prd|live)\\b"
+    moneyThreshold: 1000
+    bulkThreshold: 100
+    allowedDomains: ["yourco.com", "slack.com"]           # enables the external-destination check
+  behavior: { burstCount: 5, burstWindowMs: 60000, denialMemoryMs: 600000 }
+  judge:                       # optional model second opinion, only for calls already headed to a human
+    enabled: false
+    model: claude-haiku-5-5
+    apiKeyEnv: ANTHROPIC_API_KEY
+    prior: 0.5

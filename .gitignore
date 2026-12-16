@@ -1,0 +1,8 @@
+node_modules/
+dist/
+eval-report/
+*.jsonl
+interlock-state.json
+.env
+lab-report/
+.demo/

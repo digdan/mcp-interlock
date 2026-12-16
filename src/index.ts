@@ -1,0 +1,14 @@
+export * from "./types.js";
+export { loadConfig, resolveConfig, DEFAULT_CONFIG, type InterlockConfig } from "./config.js";
+export { RiskEngine, aggregate, decide, band } from "./risk/engine.js";
+export { Calibrator } from "./risk/calibration.js";
+export { profileTool } from "./risk/profile.js";
+export { TaintTracker } from "./risk/detectors/taint.js";
+export { BehaviorTracker } from "./risk/detectors/behavior.js";
+export { AnthropicJudge, type Judge } from "./risk/detectors/judge.js";
+export { Gateway } from "./proxy/gateway.js";
+export { UpstreamManager } from "./proxy/upstreams.js";
+export { createMcpServer } from "./proxy/server.js";
+export { startMcpHttp, startAdmin } from "./proxy/http.js";
+export { AuditLog } from "./controls/audit.js";
+export { VERSION } from "./version.js";

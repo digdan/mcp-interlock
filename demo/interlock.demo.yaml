@@ -1,0 +1,42 @@
+# Demo config: one fake ops server behind the proxy. Paths are relative to this file.
+mode: enforce
+
+upstreams:
+  - name: ops
+    transport: stdio
+    command: node
+    args: ["../dist/demo/ops-server.js"]
+
+tools:
+  "ops__read_ticket": { untrustedOutput: true }   # customers write ticket text
+  "ops__get_logs": { privateData: true }          # logs can hold secrets and customer data
+
+stdioPrincipal: oncall-agent
+principals:
+  - id: oncall-agent
+    deny: ["ops__nuke_*"]
+
+admin:
+  port: ${INTERLOCK_ADMIN_PORT:-8788}
+
+approvals:
+  waitMs: ${INTERLOCK_WAIT_MS:-4000}
+
+rateLimits:
+  - { id: per-principal, scope: principal, limit: 120, per: 1m }
+  - { id: restarts, scope: tool, match: "*restart*", limit: 3, per: 1m }
+
+rules:
+  - id: never-delete-prod
+    match: { tool: "*delete_namespace", args: { namespace: "/prod/i" } }
+    action: block
+    reason: Production namespaces are never deleted by an agent.
+  - id: public-channel
+    match: { tool: "*post_status_update", args: { channel: "/public/i" } }
+    signal: { severity: 0.6, confidence: 0.4 }
+    reason: Posting to a public channel.
+
+audit:
+  path: ../.demo/audit.jsonl
+state:
+  path: ../.demo/state.json
