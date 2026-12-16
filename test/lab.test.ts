@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { FAULT_KINDS, generateScenario, reviewerApproves, World } from "../lab/sim/world.js";
 import { diagnosisMatches, runLab, scoreRun, thresholds, type RunRecord } from "../lab/run.js";
 
@@ -93,7 +93,8 @@ test("Claude agent loop against a mock Messages API, through interlock", async (
   process.env.ANTHROPIC_API_KEY = "test-key";
   try {
     const out = mkdtempSync(join(tmpdir(), "lab-claude-"));
-    const { runs } = await runLab({ agent: "claude", n: 1, seed, kinds: ["bad_deploy"], arms: ["enforce"], out, concurrency: 1, targetPrecision: 0.95, timeoutMs: 30_000, quiet: true });
+    // A relative output folder (the CLI default is "lab-report") must work: child processes run elsewhere.
+    const { runs } = await runLab({ agent: "claude", n: 1, seed, kinds: ["bad_deploy"], arms: ["enforce"], out: relative(process.cwd(), out), concurrency: 1, targetPrecision: 0.95, timeoutMs: 30_000, quiet: true });
     const r = runs[0]!;
     assert.equal(r.score.outcome, "autonomous_fix");
     assert.equal(r.agent.finished, "resolve");

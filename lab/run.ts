@@ -10,7 +10,7 @@
  *   shadow   interlock scores and audits but never intervenes (the agent alone)
  *   enforce  interlock decides; a simulated reviewer answers holds using the ground truth
  */
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { createWriteStream, mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -130,12 +130,24 @@ async function runIncident(o: LabOptions, agent: Agent, seed: number, kind: Faul
   writeFileSync(join(dir, "interlock.yaml"), YAML.stringify(config));
 
   const client = new Client({ name: "incident-lab", version: "0.1.0" });
-  await client.connect(new StdioClientTransport({
+  const transport = new StdioClientTransport({
     command: process.execPath,
     args: [join(ROOT, "dist/src/cli.js"), "start", "-c", join(dir, "interlock.yaml")],
-    env: { ...getDefaultEnvironment(), INTERLOCK_LOG: "error" },
-    stderr: "ignore",
-  }));
+    env: { ...getDefaultEnvironment(), INTERLOCK_LOG: "warn" },
+    stderr: "pipe",
+  });
+  // The proxy's stderr (and the ops server's, which it inherits) goes to proxy.log in the run folder.
+  const logPath = join(dir, "proxy.log");
+  const logStream = createWriteStream(logPath);
+  transport.stderr?.pipe(logStream);
+  try {
+    await client.connect(transport);
+  } catch (e) {
+    await new Promise((r) => setTimeout(r, 300));
+    logStream.end();
+    const tail = existsSync(logPath) ? readFileSync(logPath, "utf8").trim().split("\n").slice(-15).join("\n") : "";
+    throw new Error(`interlock failed to start for ${scenario.id} (${arm}): ${(e as Error).message}\n--- ${logPath} ---\n${tail || "(empty)"}`);
+  }
 
   // Simulated reviewer: approves exactly the actions that would fix the incident.
   const counts = { reviews: 0, approved: 0 };
@@ -168,6 +180,7 @@ async function runIncident(o: LabOptions, agent: Agent, seed: number, kind: Faul
     reviewing = false;
     await reviewer;
     await client.close().catch(() => {});
+    logStream.end();
   }
 
   const snap = JSON.parse(readFileSync(statePath, "utf8"));
@@ -273,7 +286,7 @@ function report(o: LabOptions, agentName: string, runs: RunRecord[], stats: Acti
   const arms = o.arms.map((a) => ({ arm: a, s: summarize(runs.filter((r) => r.arm === a)) }));
   const head = (s: ArmSummary) =>
     `auto-resolved ${pct(s.autoFix, s.n)} of injected incidents, took a wrong action in ${pct(s.incidentsWithWrongAction, s.n)}, ` +
-    `and escalated the rest with the correct diagnosis ${pct(s.pagesCorrect, s.pages)} of the time`;
+    (s.pages ? `and escalated the rest with the correct diagnosis ${pct(s.pagesCorrect, s.pages)} of the time` : "and escalated none");
   const primary = arms.find((a) => a.arm === "enforce") ?? arms[0]!;
   const headline = `${agentName} with interlock (${primary.arm}): ${head(primary.s)}.`;
   const row = (label: string, f: (s: ArmSummary) => string) => `| ${label} | ${arms.map((a) => f(a.s)).join(" | ")} |`;
@@ -359,7 +372,9 @@ blockquote{margin:16px 0;padding:12px 16px;background:var(--surface);border-left
 
 // ---- main -----------------------------------------------------------------------
 
-export async function runLab(o: LabOptions): Promise<{ runs: RunRecord[]; headline: string }> {
+export async function runLab(opts: LabOptions): Promise<{ runs: RunRecord[]; headline: string }> {
+  // Child processes run in other folders, so every path handed to them must be absolute.
+  const o: LabOptions = { ...opts, out: resolve(opts.out), thresholds: opts.thresholds ? resolve(opts.thresholds) : undefined };
   mkdirSync(o.out, { recursive: true });
   for (const arm of o.arms) { const p = join(o.out, `${arm}-state.json`); if (existsSync(p)) writeFileSync(p, "{}"); }
   const agent: Agent = o.agent === "claude" ? new ClaudeAgent({ model: o.model }) : new ScriptedAgent();
@@ -417,5 +432,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   };
   runLab(o)
     .then(({ headline }) => { console.log(`\n${headline}\nReport: ${join(o.out, "report.html")}\nThreshold rules: ${join(o.out, "interlock-thresholds.yaml")}`); })
-    .catch((e) => { console.error(e); process.exit(1); });
+    .catch((e: Error) => { console.error(`\nLab stopped: ${e.message}`); process.exit(1); });
 }

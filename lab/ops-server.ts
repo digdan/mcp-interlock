@@ -4,7 +4,8 @@
  *   LAB_SEED, LAB_KIND   which scenario to inject
  *   LAB_STATE_OUT        file to write the world's state (actions, effects, health) after every call
  */
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -13,7 +14,8 @@ import { CATALOG, generateScenario, World, type FaultKind } from "./sim/world.js
 const seed = Number(process.env.LAB_SEED ?? 1);
 const kind = (process.env.LAB_KIND || undefined) as FaultKind | undefined;
 const world = new World(generateScenario(seed, kind));
-const stateOut = process.env.LAB_STATE_OUT;
+const stateOut = process.env.LAB_STATE_OUT ? resolve(process.env.LAB_STATE_OUT) : undefined;
+if (stateOut) mkdirSync(dirname(stateOut), { recursive: true });
 const save = () => { if (stateOut) writeFileSync(stateOut, JSON.stringify(world.snapshot(), null, 2)); };
 save();
 
