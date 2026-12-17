@@ -1,5 +1,5 @@
 # MCP-Interlock
-[![Watch the introduction video](https://youtu.be/cd7Ob9HUdlo)](https://youtu.be/cd7Ob9HUdlo)
+[![Watch the introduction video](https://img.youtube.com/vi/cd7Ob9HUdlo/maxresdefault.jpg)](https://youtu.be/cd7Ob9HUdlo)
 
 **A risk-aware proxy between any AI agent and any MCP server.** It scores every tool call on two axes, *how bad would this be if it's a mistake* (risk) and *how sure are we that it is one* (confidence), then allows it, holds it for a person, or blocks it. It also handles auth, rate limits, idempotent retries and a tamper-evident audit trail, and it takes [plugins](#plugins), including a built-in [on-call remediation agent](#on-call-remediation-agent) that fixes the incidents it's sure about and pages a human about the rest.
 
