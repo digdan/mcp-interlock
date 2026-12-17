@@ -19,9 +19,18 @@ export interface AgentResult {
   usage?: { input_tokens: number; output_tokens: number };
 }
 
+export interface IncidentEnv {
+  /** Admin API of the interlock process handling this incident. */
+  adminUrl: string;
+  /** The firing alerts, structured. */
+  alerts: Array<Record<string, unknown>>;
+}
+
 export interface Agent {
   name: string;
-  run(alert: string, client: Client, signal?: AbortSignal): Promise<AgentResult>;
+  run(alert: string, client: Client, signal?: AbortSignal, env?: IncidentEnv): Promise<AgentResult>;
+  /** Agents that live inside interlock as a plugin add their entry to the proxy's config. */
+  plugins?(): Array<Record<string, unknown>>;
 }
 
 export const END_TOOLS = ["page_oncall_human", "resolve_incident"];

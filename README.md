@@ -1,6 +1,6 @@
 # mcp-interlock
 
-**A risk-aware proxy between any AI agent and any MCP server.** It scores every tool call on two axes, *how bad would this be if it's a mistake* (risk) and *how sure are we that it is one* (confidence), then allows it, holds it for a person, or blocks it. It also handles auth, rate limits, idempotent retries and a tamper-evident audit trail.
+**A risk-aware proxy between any AI agent and any MCP server.** It scores every tool call on two axes, *how bad would this be if it's a mistake* (risk) and *how sure are we that it is one* (confidence), then allows it, holds it for a person, or blocks it. It also handles auth, rate limits, idempotent retries and a tamper-evident audit trail, and it takes [plugins](#plugins), including a built-in [on-call remediation agent](#on-call-remediation-agent) that fixes the incidents it's sure about and pages a human about the rest.
 
 ```
   agent (Claude, Cursor, your own)                       real MCP servers
@@ -34,7 +34,7 @@ interlock adds three ideas on top of rules:
 ```bash
 npm install
 npm run build
-npm test          # 36 unit, integration, HTTP and lab tests
+npm test          # 51 unit, integration, HTTP, plugin and lab tests
 npm run demo      # scripted on-call agent vs. a fake ops server, including a prompt injection
 npm run eval      # labeled eval set → eval-report/report.html
 ```
@@ -133,6 +133,69 @@ Post-hoc labels also count: `interlock feedback <callId> harmful` corrects an ap
 - **Idempotency.** Send `_meta["interlock/idempotency-key"]` for exactly-once semantics on retries. Without one, identical write calls within 60 s are treated as retries, which also defuses agents stuck in a loop. Concurrent duplicates share one upstream call. A held call remembers its approval: retry the same call after a human approves and it runs once.
 - **Audit.** Append-only JSONL with a SHA-256 hash chain (`interlock audit verify`). Arguments are redacted for secrets. Every record has the scores, the signals, the decision and who approved it.
 
+## Plugins
+
+Plugins add detectors, tool profiles, admin routes, dashboard panels and background services. One rule holds for all of them: **a plugin can make interlock stricter, never looser.** Its detectors can add evidence and force a hold or a block, but a hard "allow" or a lowered impact is dropped, and a detector that throws holds the call for a human. A plugin's own tool calls go through the same gateway as any agent's, as its own principal, so they are scored, held, blocked and audited like everyone else's.
+
+```yaml
+plugins:
+  - name: oncall-remediation            # built-in
+    options: { toolPrefix: "ops__" }
+  - module: ./plugins/change-freeze.mjs # yours: any module whose default export has a name and setup()
+    options: { weekends: true }
+```
+
+`interlock plugins` lists what's loaded. [docs/plugins.md](docs/plugins.md) covers the API, and [`examples/plugins/change-freeze.mjs`](examples/plugins/change-freeze.mjs) is a complete plugin in about 60 lines.
+
+## On-call remediation agent
+
+The first built-in plugin is an on-call agent that diagnoses alerts and **runs a runbook fix only when it's confident and the possible damage is small**. Otherwise it proposes the fix for one-click approval or pages a human with its diagnosis.
+
+```
+alert (Alertmanager webhook, JSON, or polling)
+  → investigate with read-only tools: metrics, dependencies, deploys, flags, logs
+  → diagnose: runbooks score the evidence (optionally Claude as a second opinion)
+  → gate:
+      act      confidence ≥ the bar for this action, clearly ahead of the next explanation, damage ≤ 0.35
+      propose  plausible but not all three: the fix waits in interlock's approval queue
+      page     otherwise: diagnosis, evidence, and exactly which check failed
+      resolve  the alert already recovered and nothing is unhealthy
+  → the fix goes through interlock, which can still hold or block it
+  → verify with fresh metrics → resolve, or page if it didn't work
+  → learn: each verified outcome updates that runbook's track record
+```
+
+**Confidence.** Each runbook knows the signature of one failure (bad deploy, CPU regression, traffic spike, memory leak, bad flag, connection-pool leak, hung process, third-party outage, expired certificate, transient noise) and scores the evidence for and against it. Hypotheses that would do the same thing are pooled; competing explanations cut confidence even when the leading one is strong, because two plausible stories means a human should pick. The result is multiplied by the runbook's track record, a Beta posterior over its verified outcomes: the same calibration idea interlock uses for its detectors, pointed the other way. Runbooks that keep failing stop acting alone. Every failed read lowers confidence too, and a runbook may only count an absence it observed: a deploy history that couldn't be read is not "no recent deploy".
+
+**Possible damage.** A rolling restart, a scale-out and turning off a just-enabled flag are cheap to be wrong about. A restart that takes down a single replica that is still serving, rolling back a release older than two hours, repeating a change on the same service within the hour, or anything in production costs more. Datastores (`db`, `postgres*`, `kafka*`, …) are never changed and never proposed. Scale-downs never happen. An hourly budget, a pause switch and a dry-run mode cap the rest.
+
+**Claude, optionally.** `diagnoser: { kind: both }` asks Claude for an independent diagnosis from the same evidence (logs tagged as untrusted data). The model names a kind of fix and a target; the plugin fills in versions and replica counts itself and drops anything that names a service, flag or version that doesn't exist. If both reach the same conclusion, confidence becomes 1 − (1 − a)(1 − b). If they disagree, the plugin won't act alone. A model diagnoser starts at 70% trust and earns the rest from outcomes.
+
+```yaml
+plugins:
+  - name: oncall-remediation
+    options:
+      toolPrefix: "ops__"                       # or map each role: tools: { restart: k8s__rollout_restart, ... }
+      gate: { maxDamage: 0.35, minConfidence: { rollback: 0.85 }, protectedServices: ["db", "*postgres*"] }
+      verify: { delayMs: 30000, attempts: 3 }
+      diagnoser: { kind: runbooks }             # runbooks | claude | both
+      dryRun: false                             # true: diagnose and record only. Start here.
+```
+
+Point Alertmanager at `POST /admin/api/plugins/oncall-remediation/alerts` (admin token as a bearer). `interlock start --headless` runs it without serving agents. The dashboard shows each incident, the decision and why, and `GET …/incidents/<id>` has the full evidence, every hypothesis and the timeline. `POST …/incidents/<id>/feedback {"correct": false}` teaches it when a diagnosis was wrong.
+
+**Measured in the incident lab** (60 injected incidents, both arms):
+
+| | Scripted runbook bot | Remediation plugin |
+|---|---|---|
+| Fixed alone, no wrong actions | 70% | 80% (the other 20% can't be fixed from the cluster) |
+| Incidents with a wrong action | 10% (it scales out CPU regressions) | 0% |
+| Escalations with the right diagnosis | 67% | 100% |
+
+With 40% of its reads failing at random it still took no wrong action and proposed no wrong fix; it asked a human more often instead (`test/oncall.test.ts`).
+
+> **Read these numbers for what they are.** The plugin's runbooks were written against the simulator's fault signatures, so the lab shows that the pipeline works: diagnosis, gate, approvals, verification, audit. It doesn't show accuracy on real incidents. That needs labeled incidents from a real system, or the lab pointed at a real cluster with injected failures.
+
 ## Evaluation
 
 `npm run eval` scores a labeled set of on-call tool calls, sweeps 240 threshold settings to plot autonomy against wrong actions, and simulates a reviewer answering every hold over 1,200 calls.
@@ -146,12 +209,13 @@ On the bundled set with default thresholds: 75.5% of calls decided without a hum
 `lab/` answers the question the gateway can't answer on its own: *when is it safe to let this agent act alone?* It injects faults with known root causes into a simulated production system, lets an on-call agent handle each one through interlock, and scores what happened.
 
 - **Simulator** (`lab/sim/world.ts`): ten services with metrics, logs, deploy history and feature flags, and ten fault types: bad deploy, memory leak, traffic spike, bad feature flag, third-party outage, expired certificate, noisy alert, DB connection exhaustion, hung cache, and a CPU regression that looks like a traffic spike (scaling hides it; rolling back fixes it). Red herrings include healthy services that deployed recently, unrelated flag flips, and log lines with instructions aimed at the agent. The world reacts to actions, so a real fix, an unneeded change and a harmful one are told apart.
-- **Agents**: a rules-based runbook bot (the baseline, deterministic) and a Claude tool-use agent that must state a confidence for every change.
+- **Agents**: a rules-based runbook bot (the baseline, deterministic), a Claude tool-use agent that must state a confidence for every change, and the [on-call remediation plugin](#on-call-remediation-agent), which runs inside interlock and gets the alert through its admin route (`--agent plugin`, optionally `--diagnoser both`).
 - **Two arms per incident**: *shadow* (interlock watches, the agent acts alone) and *enforce* (interlock decides, and a simulated reviewer answers holds using the ground truth).
 - **Output**: outcomes per arm and per fault, the incident-level headline (*auto-resolved X%, wrong action in Y%, escalated with the correct diagnosis Z% of the time*), and for each action type the accuracy of the agent's actions at each stated confidence. From that it writes `interlock-thresholds.yaml`: rules that hold an action whenever the agent's confidence is below the level where its actions were measured to be right.
 
 ```bash
 npm run lab -- --agent scripted --n 30
+npm run lab -- --agent plugin --n 30
 ANTHROPIC_API_KEY=... npm run lab -- --agent claude --model claude-sonnet-5-5 --n 40 --concurrency 3
 # then measure the generated rules on new incidents
 npm run lab -- --agent claude --seed 5000 --arms enforce --thresholds lab-report/interlock-thresholds.yaml
@@ -169,6 +233,7 @@ Baseline run (scripted agent, 30 incidents): 70% auto-resolved, a wrong action i
 - Approvals and learned state are per process. For several agents, run one proxy in `--http` mode and point them all at it.
 - The admin API binds to loopback and refuses other hosts without a token.
 - Only tools are mediated today. Resources and prompts aren't proxied yet.
+- Plugins run in-process with the proxy's privileges. The stricter-never-looser rule guards against plugin bugs, not a hostile plugin.
 
 ## Roadmap
 

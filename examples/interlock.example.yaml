@@ -91,7 +91,21 @@ audit:
   includeResults: false
 
 state:
-  path: ./interlock-state.json    # learned calibration and per-principal history
+  path: ./interlock-state.json    # learned calibration, per-principal history, plugin state
+
+# Plugins can add detectors, routes, dashboard panels and services. They can make interlock stricter, never looser,
+# and their own tool calls go through the gateway as their own principal. See docs/plugins.md.
+plugins:
+  - name: oncall-remediation        # built-in: diagnose alerts, fix only when confident and cheap to be wrong
+    enabled: false
+    options:
+      toolPrefix: "ops__"           # upstream namespace of the ops tools (or map each role under tools:)
+      dryRun: true                  # start by recording what it would do
+      gate: { maxDamage: 0.35, protectedServices: ["db", "*postgres*", "*kafka*"] }
+      diagnoser: { kind: runbooks } # runbooks | claude | both
+  - module: ./plugins/change-freeze.mjs   # yours: path relative to this file, or a package name
+    enabled: false
+    options: { weekends: true }
 
 risk:
   thresholds:

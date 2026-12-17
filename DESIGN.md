@@ -51,4 +51,23 @@ If assessment throws, the call doesn't run: the agent gets an error result and t
 
 In scope: prompt injection via tool results, agents exceeding their mandate (destructive mistakes, loops, retries after a block), credential exfiltration through outbound tools, and tampering with the record of what happened.
 
-Out of scope: a malicious upstream server's behavior after it receives an allowed call; compromise of the host running the proxy; covert channels that don't pass through tool arguments.
+Out of scope: a malicious upstream server's behavior after it receives an allowed call; compromise of the host running the proxy; covert channels that don't pass through tool arguments; a hostile plugin (plugins run in-process with the proxy's privileges).
+
+## Why plugins can only tighten
+
+A plugin is code the operator installs, so it can't be fully untrusted. But plugin bugs are likely, and a bug in a safety layer should fail toward a human, not toward "allowed". So the extension points are shaped so the worst a buggy plugin can do is cost reviewer time: detectors add evidence, raise impact and force holds or blocks; profilers raise risk; neither can lower anything or allow a call. A detector that throws holds the call. Operator config is still applied last, because it's the operator's explicit decision.
+
+The same reasoning puts a plugin's own tool calls through the gateway. An agent that lives inside the proxy is still an agent: it gets a principal, allow/deny lists, rate limits, holds and audit records. The alternative, a trusted internal path, would make every plugin a bypass.
+
+## The remediation agent's gate
+
+The plugin asks the mirror image of interlock's question. Interlock asks *how bad if this call is a mistake* × *how sure are we that it is one*. The agent asks *how sure am I that I'm right* × *how bad if I'm not*. Both are two-axis decisions for the same reason: a single score conflates a cheap fix the agent is unsure of with an expensive fix it's sure of, and those need different handling.
+
+Choices worth defending:
+
+- **Runbooks over a free-form model.** A runbook's evidence and verdict are inspectable, and its accuracy can be measured per failure type. The model is an optional second opinion whose agreement raises confidence (noisy-OR, as for independent detectors) and whose disagreement blocks autonomous action. It never builds an action itself: it names a kind and a target, and the plugin fills in versions and replica counts from evidence or drops the suggestion.
+- **Pooling by conclusion, then sharing.** Two runbooks that both say "roll back checkout" corroborate each other. Two that disagree split the evidence, so confidence drops even if one of them is strong. "Two plausible stories" is exactly when a human should pick.
+- **Trust comes from verified outcomes.** Confidence is evidence × the runbook's track record, a Beta posterior over fixes that did or didn't make the metrics recover. A runbook starts at its prior and earns or loses autonomy. Human feedback on escalations counts too.
+- **Absence of evidence isn't evidence of absence.** A read that fails lowers confidence, and runbooks may only use "there was no recent deploy" if the deploy history was actually read. A degraded-evidence test caught the alternative: with the deploy read failing, a CPU regression looked like a traffic spike and the plugin scaled it out alone.
+- **Propose, don't just page.** When the diagnosis is plausible but not certain, the fix goes into interlock's approval queue with the diagnosis attached, so the reviewer's decision is one click and the call still runs exactly once. If nobody answers, the plugin pages.
+- **Verify before claiming success.** A fix counts only if fresh metrics recover. A fix that didn't work is paged and counted against the runbook.

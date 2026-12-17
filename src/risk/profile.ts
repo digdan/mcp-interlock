@@ -1,6 +1,7 @@
 import type { InterlockConfig, ToolOverride, UpstreamConfig } from "../config.js";
+import type { PluginProfiler } from "../plugins/types.js";
 import type { ToolClass, ToolInfo, ToolProfile } from "../types.js";
-import { clamp, globMatch } from "../util/common.js";
+import { clamp, globMatch, log } from "../util/common.js";
 
 /** Baseline impact for each class: what's at stake if a call of this kind is a mistake. */
 export const CLASS_IMPACT: Record<ToolClass, number> = {
@@ -50,8 +51,16 @@ function classFromName(name: string): { cls: ToolClass | null; token?: string } 
   return readToken ? { cls: "read", token: readToken } : { cls: null };
 }
 
-/** Compute a tool's static profile. Overrides win over annotations, annotations over name heuristics. */
-export function profileTool(tool: ToolInfo, cfg: InterlockConfig, upstream?: UpstreamConfig): ToolProfile {
+/**
+ * Compute a tool's static profile. Operator overrides win over plugins, plugins over annotations,
+ * annotations over name heuristics. Plugins can only raise a tool's risk.
+ */
+export function profileTool(
+  tool: ToolInfo,
+  cfg: InterlockConfig,
+  upstream?: UpstreamConfig,
+  profilers: Array<{ plugin: string; fn: PluginProfiler }> = [],
+): ToolProfile {
   const reasons: string[] = [];
   const fromName = classFromName(tool.name);
   let cls: ToolClass;
@@ -90,6 +99,30 @@ export function profileTool(tool: ToolInfo, cfg: InterlockConfig, upstream?: Ups
   if (a.openWorldHint === true) reasons.push("annotation openWorldHint → output treated as untrusted");
   let privateData = !!upstream?.privateData;
   let exfilSink = cls === "comms" || cls === "exec" || (a.openWorldHint === true && cls !== "read");
+
+  // Plugins: tighten only.
+  for (const { plugin, fn } of profilers) {
+    let patch: ReturnType<PluginProfiler>;
+    try {
+      patch = fn(tool, { class: cls, impact: clamp(impact), readOnly: cls === "read", untrustedOutput, privateData, exfilSink, reasons: [...reasons] });
+    } catch (e) {
+      log.warn(`plugin ${plugin} profiler failed on ${tool.exposedName}: ${(e as Error).message}`);
+      continue;
+    }
+    if (!patch) continue;
+    const before = { cls, impact };
+    if (patch.class && CLASS_IMPACT[patch.class] > CLASS_IMPACT[cls]) {
+      cls = patch.class;
+      impact = Math.max(impact, CLASS_IMPACT[cls]);
+      if (cls === "comms" || cls === "exec") exfilSink = true;
+    }
+    if (typeof patch.impact === "number" && patch.impact > impact) impact = patch.impact;
+    if (patch.untrustedOutput) untrustedOutput = true;
+    if (patch.privateData) privateData = true;
+    if (patch.exfilSink) exfilSink = true;
+    if (cls !== before.cls || impact !== before.impact || patch.untrustedOutput || patch.privateData || patch.exfilSink)
+      reasons.push(`plugin ${plugin}${patch.reason ? `: ${patch.reason}` : ""}`);
+  }
 
   // Operator overrides, in config order (later globs win).
   const merged: ToolOverride = {};

@@ -113,3 +113,5 @@ export const META_DECISION = `${META_PREFIX}/decision`;
 /** Optional: the agent's own confidence (0..1) in this call. Rules can gate on it once it has been measured. */
 export const META_AGENT_CONFIDENCE = `${META_PREFIX}/agent-confidence`;
 export const META_AGENT_RATIONALE = `${META_PREFIX}/agent-rationale`;
+/** Optional: `true` asks for a human even when interlock would allow the call. A caller may always tighten. */
+export const META_REQUIRE_APPROVAL = `${META_PREFIX}/require-approval`;

@@ -1,4 +1,5 @@
 import type { InterlockConfig, RiskConfig, UpstreamConfig } from "../config.js";
+import type { PluginDetector, PluginProfiler } from "../plugins/types.js";
 import type { Assessment, Band, CallContext, Decision, HardRuleHit, Signal, ToolInfo, ToolProfile } from "../types.js";
 import { clamp, round } from "../util/common.js";
 import { analyzeArgs } from "./detectors/args.js";
@@ -76,6 +77,11 @@ export interface EngineDeps {
   behavior: BehaviorTracker;
   judge?: Judge;
   upstream?: (name: string) => UpstreamConfig | undefined;
+  /** Registered by plugins at setup. They can add evidence, never remove it. */
+  plugins: {
+    detectors: Array<{ plugin: string; detector: PluginDetector }>;
+    profilers: Array<{ plugin: string; fn: PluginProfiler }>;
+  };
 }
 
 export class RiskEngine {
@@ -90,6 +96,7 @@ export class RiskEngine {
       behavior: extra.behavior ?? new BehaviorTracker(cfg.risk.behavior),
       judge: extra.judge,
       upstream: extra.upstream ?? ((n) => cfg.upstreams.find((u) => u.name === n)),
+      plugins: extra.plugins ?? { detectors: [], profilers: [] },
     });
   }
 
@@ -100,7 +107,7 @@ export class RiskEngine {
   profile(tool: ToolInfo): ToolProfile {
     let p = this.profiles.get(tool.exposedName);
     if (!p) {
-      p = profileTool(tool, this.cfg, this.deps.upstream?.(tool.upstream));
+      p = profileTool(tool, this.cfg, this.deps.upstream?.(tool.upstream), this.deps.plugins.profilers);
       this.profiles.set(tool.exposedName, p);
     }
     return p;
@@ -132,7 +139,34 @@ export class RiskEngine {
     hard.push(...(pol.hard ?? []));
     if (r.detectors.taint) signals.push(...this.deps.taint.check(ctx, callProfile));
     if (r.detectors.behavior) signals.push(...this.deps.behavior.check(ctx, callProfile));
+    this.runPluginDetectors(ctx, callProfile, impact, signals, hard);
     return { profile, impact, signals, hard };
+  }
+
+  /**
+   * Plugin detectors run after the core ones. Tighten only: signals are added, impact only goes up,
+   * and hard rules can hold or block but never allow. A detector that throws (or returns a promise,
+   * which means it was written as async) holds the call for a human rather than letting it through.
+   */
+  private runPluginDetectors(ctx: CallContext, profile: ToolProfile, impact: ImpactAdjustment[], signals: Signal[], hard: HardRuleHit[]): void {
+    for (const { plugin, detector } of this.deps.plugins.detectors) {
+      const base = `plugin.${plugin}.${detector.id}`;
+      let out: ReturnType<PluginDetector["check"]>;
+      try {
+        out = detector.check(ctx, profile);
+        if (out && typeof (out as unknown as Promise<unknown>).then === "function") throw new Error("detectors must be synchronous");
+      } catch (e) {
+        hard.push({ id: `${base}.error`, action: "hold", reason: `plugin ${plugin} detector ${detector.id} failed (${(e as Error).message}), so a human decides` });
+        continue;
+      }
+      if (!out) continue;
+      for (const s of out.signals ?? []) {
+        const id = s.id.startsWith(`${plugin}.`) ? s.id : `${plugin}.${s.id}`;
+        signals.push(mkSignal(id, base, clamp(s.severity), clamp(s.confidence), s.reason, s.evidence));
+      }
+      for (const a of out.impact ?? []) if (a.delta > 0) impact.push({ delta: a.delta, reason: `${a.reason} (plugin ${plugin})` });
+      for (const h of out.hard ?? []) if (h.action === "hold" || h.action === "block") hard.push({ id: `${base}.${h.id}`, action: h.action, reason: h.reason });
+    }
   }
 
   /** Apply config overrides and learned calibration to raw signals. */

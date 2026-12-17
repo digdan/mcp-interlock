@@ -6,6 +6,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { loadConfig } from "./config.js";
 import { AuditLog } from "./controls/audit.js";
 import { runEval } from "./eval/run.js";
+import { PluginHost } from "./plugins/host.js";
 import { Gateway } from "./proxy/gateway.js";
 import { startAdmin, startMcpHttp } from "./proxy/http.js";
 import { createMcpServer } from "./proxy/server.js";
@@ -16,10 +17,12 @@ import { VERSION } from "./version.js";
 const HELP = `mcp-interlock ${VERSION}: a risk-aware proxy between AI agents and MCP servers
 
 Usage:
-  interlock start [-c interlock.yaml] [--http] [--principal <id>] [--shadow]
+  interlock start [-c interlock.yaml] [--http] [--headless] [--principal <id>] [--shadow]
       Run the proxy. Default transport is stdio (point your agent's MCP config at this command).
       --http serves Streamable HTTP for remote agents (bearer tokens per principal).
+      --headless serves no agents: upstreams, plugins and the admin API only (e.g. for on-call remediation).
       --shadow scores and audits every call but never blocks: try it on real traffic first.
+  interlock plugins [--admin <url>] [--token <t>]       List loaded plugins and their status
   interlock approvals [--admin <url>] [--token <t>]     List calls waiting for approval
   interlock approve <id> [--note <text>]                 Approve a held call
   interlock deny <id> [--note <text>]                    Deny a held call
@@ -57,10 +60,13 @@ async function start(args: string[]): Promise<void> {
   const cfgPath = flag(args, "-c", "--config") ?? "interlock.yaml";
   const cfg = loadConfig(cfgPath);
   if (args.includes("--shadow")) cfg.mode = "shadow";
+  // Plugins load first so their principals exist before auth is built.
+  const plugins = await PluginHost.load(cfg);
   const upstreams = new UpstreamManager(cfg);
   await upstreams.connectAll();
   const gateway = new Gateway(cfg, upstreams);
-  log.info(`mode=${cfg.mode}, ${upstreams.list().length} tools from ${cfg.upstreams.length} upstream(s)`);
+  await plugins.attach(gateway);
+  log.info(`mode=${cfg.mode}, ${upstreams.list().length} tools from ${cfg.upstreams.length} upstream(s)${plugins.names.length ? `, plugins: ${plugins.names.join(", ")}` : ""}`);
 
   let shuttingDown = false;
   const shutdown = async (code = 0) => {
@@ -72,7 +78,14 @@ async function start(args: string[]): Promise<void> {
   process.on("SIGINT", () => void shutdown(0));
   process.on("SIGTERM", () => void shutdown(0));
 
-  if (cfg.admin.enabled) await startAdmin(gateway);
+  // The process that owns the admin port runs plugin services; other stdio copies stay on standby.
+  const admin = cfg.admin.enabled ? await startAdmin(gateway) : null;
+  await plugins.start({ leader: admin ? admin.listening : true });
+  if (args.includes("--headless")) {
+    log.info("headless: not serving agents");
+    setInterval(() => {}, 1 << 30); // stay up until a signal
+    return;
+  }
   if (args.includes("--http")) {
     await startMcpHttp(gateway);
   } else {
@@ -93,6 +106,13 @@ async function main(): Promise<void> {
   switch (cmd) {
     case "start":
       return start(args);
+    case "plugins": {
+      const r = (await adminCall(args, "plugins")) as { plugins: Array<Record<string, unknown>> };
+      if (!r.plugins.length) return console.log("No plugins are loaded.");
+      for (const p of r.plugins)
+        console.log(`${p.name}${p.version ? ` ${p.version}` : ""}  [${p.status}]  ${p.source}, principal ${p.principal}\n  ${p.detail ?? p.description ?? ""}${p.error ? `\n  error: ${p.error}` : ""}\n  ${(p.routes as string[]).length ? `routes: ${(p.routes as string[]).join(", ")}` : "no routes"}; ${p.detectors} detector(s), ${p.profilers} profiler(s)\n`);
+      return;
+    }
     case "approvals": {
       const r = (await adminCall(args, "approvals?status=pending")) as { approvals: Array<Record<string, unknown>> };
       if (!r.approvals.length) return console.log("Nothing is waiting for approval.");

@@ -99,7 +99,21 @@ export function startAdmin(gateway: Gateway): Promise<HttpServer> {
         if (!m || !safeEqualHex(sha256(m[1]!.trim()), tokenHash)) return send(res, 401, { error: "unauthorized" });
       }
       const route = url.pathname.slice("/admin/api/".length);
-      const body = (req.method === "POST" ? await readJson(req) : undefined) as Record<string, unknown> | undefined;
+      let body: Record<string, unknown> | undefined;
+      try {
+        body = (req.method === "POST" ? await readJson(req) : undefined) as Record<string, unknown> | undefined;
+      } catch (e) {
+        if (e instanceof SyntaxError) return send(res, 400, { error: "request body is not valid JSON" });
+        throw e;
+      }
+
+      if (req.method === "GET" && route === "plugins") return send(res, 200, { plugins: gateway.plugins?.describe() ?? [] });
+      const pm = /^plugins\/([a-z0-9-]+)\/(.*)$/.exec(route);
+      if (pm) {
+        if (!gateway.plugins) return send(res, 404, { error: "no plugins are loaded" });
+        const r = await gateway.plugins.handleRoute(pm[1]!, req.method ?? "GET", pm[2]!, url.searchParams, body);
+        return send(res, r.status, r.body);
+      }
 
       if (req.method === "GET" && route === "approvals") {
         const status = url.searchParams.get("status") ?? undefined;
