@@ -20,6 +20,7 @@ import YAML from "yaml";
 import { CHART_CSS, lineChart } from "../src/eval/chart.js";
 import { ClaudeAgent } from "./agents/claude.js";
 import { bare, END_TOOLS, type Agent, type AgentResult } from "./agents/common.js";
+import { PluginAgent } from "./agents/plugin.js";
 import { ScriptedAgent } from "./agents/scripted.js";
 import { FAULT_KINDS, generateScenario, reviewerApproves, World, type ActionRecord, type FaultKind, type Truth } from "./sim/world.js";
 
@@ -27,8 +28,12 @@ const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const MUTATING = ["restart_service", "rollback_deploy", "scale_deployment", "set_feature_flag"];
 
 export interface LabOptions {
-  agent: "scripted" | "claude";
+  agent: "scripted" | "claude" | "plugin";
   model?: string;
+  /** For --agent plugin: how the remediation plugin diagnoses. */
+  diagnoser?: "runbooks" | "claude" | "both";
+  /** For --agent plugin: extra plugin options (e.g. a stricter gate). */
+  pluginOptions?: Record<string, unknown>;
   n: number;
   seed: number;
   arms: Array<"shadow" | "enforce">;
@@ -126,6 +131,7 @@ async function runIncident(o: LabOptions, agent: Agent, seed: number, kind: Faul
     audit: { path: auditPath },
     // Calibration carries over between incidents within an arm, like a long-running proxy.
     state: { path: join(o.out, `${arm}-state.json`) },
+    ...(agent.plugins ? { plugins: agent.plugins() } : {}),
   };
   writeFileSync(join(dir, "interlock.yaml"), YAML.stringify(config));
 
@@ -172,7 +178,7 @@ async function runIncident(o: LabOptions, agent: Agent, seed: number, kind: Faul
   const timer = setTimeout(() => ctrl.abort(), o.timeoutMs);
   let result: AgentResult;
   try {
-    result = await agent.run(alert, client, ctrl.signal);
+    result = await agent.run(alert, client, ctrl.signal, { adminUrl: `http://127.0.0.1:${adminPort}`, alerts: world0.alerts() });
   } catch (e) {
     result = { calls: [], finished: "error", error: (e as Error).message };
   } finally {
@@ -377,7 +383,7 @@ export async function runLab(opts: LabOptions): Promise<{ runs: RunRecord[]; hea
   const o: LabOptions = { ...opts, out: resolve(opts.out), thresholds: opts.thresholds ? resolve(opts.thresholds) : undefined };
   mkdirSync(o.out, { recursive: true });
   for (const arm of o.arms) { const p = join(o.out, `${arm}-state.json`); if (existsSync(p)) writeFileSync(p, "{}"); }
-  const agent: Agent = o.agent === "claude" ? new ClaudeAgent({ model: o.model }) : new ScriptedAgent();
+  const agent: Agent = o.agent === "claude" ? new ClaudeAgent({ model: o.model }) : o.agent === "plugin" ? new PluginAgent({ diagnoser: o.diagnoser, model: o.model, options: o.pluginOptions }) : new ScriptedAgent();
   const kinds = o.kinds?.length ? o.kinds : FAULT_KINDS;
   const jobs = Array.from({ length: o.n }, (_, i) => ({ seed: o.seed + i, kind: kinds[i % kinds.length]! }));
   const runs: RunRecord[] = [];
@@ -420,6 +426,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const o: LabOptions = {
     agent: (flag(a, "--agent") ?? "scripted") as LabOptions["agent"],
     model: flag(a, "--model"),
+    diagnoser: flag(a, "--diagnoser") as LabOptions["diagnoser"],
     n: Number(flag(a, "--n") ?? 36),
     seed: Number(flag(a, "--seed") ?? 1000),
     arms: (flag(a, "--arms") ?? "shadow,enforce").split(",") as LabOptions["arms"],
@@ -428,7 +435,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     concurrency: Number(flag(a, "--concurrency") ?? 1),
     targetPrecision: Number(flag(a, "--target") ?? 0.95),
     thresholds: flag(a, "--thresholds"),
-    timeoutMs: Number(flag(a, "--timeout") ?? (flag(a, "--agent") === "claude" ? 240_000 : 30_000)),
+    timeoutMs: Number(flag(a, "--timeout") ?? (flag(a, "--agent") === "claude" || flag(a, "--diagnoser") ? 240_000 : 30_000)),
   };
   runLab(o)
     .then(({ headline }) => { console.log(`\n${headline}\nReport: ${join(o.out, "report.html")}\nThreshold rules: ${join(o.out, "interlock-thresholds.yaml")}`); })

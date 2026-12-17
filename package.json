@@ -41,6 +41,7 @@
     "README.md",
     "DESIGN.md",
     "LICENSE",
+    "docs",
     "examples"
   ],
   "engines": {

@@ -11,4 +11,7 @@ export { UpstreamManager } from "./proxy/upstreams.js";
 export { createMcpServer } from "./proxy/server.js";
 export { startMcpHttp, startAdmin } from "./proxy/http.js";
 export { AuditLog } from "./controls/audit.js";
+export { PluginHost } from "./plugins/host.js";
+export { definePlugin } from "./plugins/types.js";
+export type * from "./plugins/types.js";
 export { VERSION } from "./version.js";

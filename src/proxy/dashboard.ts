@@ -21,10 +21,13 @@ table{width:100%;border-collapse:collapse;font-size:13.5px}td,th{padding:7px 6px
 .pill{display:inline-block;border-radius:999px;padding:1px 9px;font-size:12px;font-weight:600;color:#fff}
 .executed,.replayed,.joined{background:var(--allow)}.held{background:var(--hold)}.blocked,.denied,.unauthorized,.rate_limited,.error,.unknown_tool{background:var(--block)}
 .empty{padding:18px;text-align:center}
+.t-ok{background:var(--allow)}.t-warn{background:var(--hold)}.t-bad{background:var(--block)}.t-info{background:var(--muted)}
+.item{padding:10px 0;border-bottom:1px solid var(--line)}.item:last-child{border-bottom:0}.item ul{margin-top:4px}
 </style></head><body>
 <header><h1>mcp-interlock</h1><input id="token" type="password" placeholder="admin token (if set)"></header>
 <main>
 <h2>Waiting for you</h2><div id="pending"><div class="card empty muted">Loading…</div></div>
+<div id="plugins"></div>
 <h2>Recent calls</h2><div class="card" style="padding:4px 10px;overflow-x:auto"><table><thead><tr><th>Outcome</th><th>Tool</th><th class="num">Risk</th><th class="num">Conf.</th><th>Why</th></tr></thead><tbody id="calls"></tbody></table></div>
 </main>
 <script>
@@ -37,6 +40,7 @@ function decide(id,action){var note=action==='deny'?prompt('Note for the agent (
 function renderPending(list){var el=document.getElementById('pending');if(!list.length){el.innerHTML='<div class="card empty muted">Nothing is waiting.</div>';return}
 el.innerHTML=list.map(function(a){return '<div class="card" id="'+esc(a.id)+'"><div class="row"><span class="tool">'+esc(a.tool)+'</span><span class="muted">'+esc(a.principal)+'</span><span class="num">risk '+a.risk.toFixed(2)+' · confidence '+a.confidence.toFixed(2)+'</span><span class="muted">'+esc(a.id)+'</span></div><ul>'+a.reasons.slice(0,6).map(function(r){return '<li>'+esc(r)+'</li>'}).join('')+'</ul><pre>'+esc(JSON.stringify(a.args,null,2))+'</pre><div class="actions"><button class="approve" onclick="decide(\\''+a.id+'\\',\\'approve\\')">Approve</button><button class="deny" onclick="decide(\\''+a.id+'\\',\\'deny\\')">Deny</button></div></div>'}).join('')}
 function renderCalls(list){document.getElementById('calls').innerHTML=list.map(function(c){var why=(c.signals||[]).map(function(s){return s.id}).join(', ')||c.note||'';return '<tr><td><span class="pill '+esc(c.outcome)+'">'+esc(c.outcome)+'</span></td><td class="tool">'+esc(c.tool)+'</td><td class="num">'+(c.risk!=null?c.risk.toFixed(2):'')+'</td><td class="num">'+(c.confidence!=null?c.confidence.toFixed(2):'')+'</td><td class="muted">'+esc(why)+'</td></tr>'}).join('')}
-function refresh(){api('approvals?status=pending').then(function(r){renderPending(r.approvals)}).catch(function(e){document.getElementById('pending').innerHTML='<div class="card empty muted">Can\\'t load ('+e.message+'). Check the token.</div>'});api('calls?limit=40').then(function(r){renderCalls(r.calls)}).catch(function(){})}
+function renderPlugins(list){document.getElementById('plugins').innerHTML=list.filter(function(p){return p.panel}).map(function(p){var pn=p.panel;return '<h2>'+esc(pn.title)+'</h2><div class="card">'+(pn.summary?'<div class="muted">'+esc(pn.summary)+'</div>':'')+(pn.items.length?pn.items.map(function(it){return '<div class="item"><div class="row"><span class="pill t-'+esc(it.tone||'info')+'">'+esc(it.status||'')+'</span><strong>'+esc(it.title)+'</strong><span class="muted">'+esc(it.id)+'</span></div>'+((it.lines||[]).length?'<ul>'+it.lines.map(function(l){return '<li>'+esc(l)+'</li>'}).join('')+'</ul>':'')+'</div>'}).join(''):'<div class="empty muted">Nothing yet.</div>')+'</div>'}).join('')}
+function refresh(){api('approvals?status=pending').then(function(r){renderPending(r.approvals)}).catch(function(e){document.getElementById('pending').innerHTML='<div class="card empty muted">Can\\'t load ('+e.message+'). Check the token.</div>'});api('calls?limit=40').then(function(r){renderCalls(r.calls)}).catch(function(){});api('plugins').then(function(r){renderPlugins(r.plugins)}).catch(function(){})}
 refresh();setInterval(refresh,2000);
 </script></body></html>`;

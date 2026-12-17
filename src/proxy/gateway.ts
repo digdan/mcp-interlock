@@ -11,7 +11,8 @@ import { AnthropicJudge } from "../risk/detectors/judge.js";
 import { RiskEngine } from "../risk/engine.js";
 import { creditWeights } from "../risk/calibration.js";
 import { isHidden } from "../risk/profile.js";
-import { META_AGENT_CONFIDENCE, META_AGENT_RATIONALE, META_DECISION, META_IDEMPOTENCY_KEY, type Assessment, type ToolInfo, type ToolResult } from "../types.js";
+import type { PluginHost } from "../plugins/host.js";
+import { META_AGENT_CONFIDENCE, META_AGENT_RATIONALE, META_DECISION, META_IDEMPOTENCY_KEY, META_REQUIRE_APPROVAL, type Assessment, type ToolInfo, type ToolResult } from "../types.js";
 import { canonicalJson, log, sha256, shortId } from "../util/common.js";
 import { redact } from "../util/secrets.js";
 import { UpstreamManager } from "./upstreams.js";
@@ -51,6 +52,10 @@ export class Gateway extends EventEmitter {
   readonly approvals: ApprovalQueue;
   readonly audit: AuditLog;
   readonly engine: RiskEngine;
+  /** Set when plugins are attached. */
+  plugins?: PluginHost;
+  /** Each plugin's persisted state, by plugin name. Saved with calibration in the state file. */
+  readonly pluginState = new Map<string, unknown>();
   private recentCalls = new Map<string, { tool: string; credit: Array<{ id: string; weight: number }>; approved?: boolean }>();
   private saveTimer: NodeJS.Timeout | null = null;
   private sweeper: NodeJS.Timeout;
@@ -122,7 +127,7 @@ export class Gateway extends EventEmitter {
       const e = this.idem.get(holdKey);
       if (e?.state === "done") {
         this.record({ callId, req, tool, outcome: "replayed", idempotency: idemKind, note: `original ${e.callId}` });
-        return this.decorate(structuredClone(e.result), { callId, decision: "allow", replayedFrom: e.callId });
+        return this.decorate(structuredClone(e.result), { callId, decision: "allow", replayedFrom: e.callId, executed: true });
       }
       if (e?.state === "inflight") {
         const r = await e.promise;
@@ -164,7 +169,13 @@ export class Gateway extends EventEmitter {
       this.record({ callId, req, tool, outcome: "error", note: `assessment failed: ${(e as Error).message}` });
       return this.decorate(textResult(`interlock could not assess this call, so it was not executed (${callId}).`, true), { callId, decision: "block" });
     }
-    const decision = this.cfg.mode === "shadow" ? "allow" : assessment.decision;
+    let decision = this.cfg.mode === "shadow" ? "allow" : assessment.decision;
+    // A caller may always ask for a human, even in shadow mode: that's its choice, not interlock intervening.
+    if (req.meta?.[META_REQUIRE_APPROVAL] === true && decision === "allow") {
+      decision = "hold";
+      const hit = { id: "agent.requested_approval", action: "hold" as const, reason: "the caller asked for a human to approve this call" };
+      assessment = { ...assessment, decision: "hold", hardRules: [...assessment.hardRules, hit], reasons: [assessment.reasons[0]!, `${hit.id} → hold: ${hit.reason}`, ...assessment.reasons.slice(1)] };
+    }
 
     if (decision === "block") {
       this.engine.deps.behavior.recordDenied(req.sessionId, tool.exposedName);
@@ -181,7 +192,7 @@ export class Gateway extends EventEmitter {
         args: redact(req.args),
         risk: assessment.risk,
         confidence: assessment.confidence,
-        reasons: assessment.reasons,
+        reasons: withRationale(assessment.reasons, req),
         signalIds: assessment.signals.map((s) => s.id),
         credit: creditWeights(assessment.signals, assessment.risk),
         idempotencyKey: explicit,
@@ -240,6 +251,7 @@ export class Gateway extends EventEmitter {
         return this.decorate(result, {
           callId,
           decision: assessment?.decision === "hold" || approval ? "hold" : "allow",
+          executed: true,
           approvalId: approval?.id,
           assessment,
           shadow: this.cfg.mode === "shadow" && assessment && assessment.decision !== "allow" ? assessment.decision : undefined,
@@ -326,18 +338,23 @@ export class Gateway extends EventEmitter {
       ...(r.note ? { note: r.note } : {}),
       ...(this.cfg.audit.includeResults && r.result ? { result: redact(r.result) } : {}),
     });
-    this.emit("call", { callId: r.callId, outcome: r.outcome, tool: r.tool?.exposedName ?? r.req.name });
+    this.emit("call", {
+      callId: r.callId, outcome: r.outcome, tool: r.tool?.exposedName ?? r.req.name, principal: r.req.principal.id, sessionId: r.req.sessionId,
+      ...(a ? { decision: a.decision, risk: a.risk, confidence: a.confidence } : {}),
+    });
   }
 
   private decorate(
     result: ToolResult,
-    d: { callId: string; decision: string; approvalId?: string; assessment?: Assessment; replayedFrom?: string; shadow?: string },
+    d: { callId: string; decision: string; approvalId?: string; assessment?: Assessment; replayedFrom?: string; shadow?: string; executed?: boolean },
   ): ToolResult {
     result._meta = {
       ...(result._meta ?? {}),
       [META_DECISION]: {
         callId: d.callId,
         decision: d.decision,
+        /** Whether the upstream call ran (or this is a replay of one that did). */
+        executed: d.executed === true,
         ...(d.assessment ? { risk: d.assessment.risk, confidence: d.assessment.confidence } : {}),
         ...(d.approvalId ? { approvalId: d.approvalId } : {}),
         ...(d.replayedFrom ? { replayedFrom: d.replayedFrom } : {}),
@@ -353,13 +370,19 @@ export class Gateway extends EventEmitter {
     const p = this.cfg.state.path;
     if (!p || !existsSync(p)) return;
     try {
-      const s = JSON.parse(readFileSync(p, "utf8")) as { calibration?: unknown; behavior?: unknown };
+      const s = JSON.parse(readFileSync(p, "utf8")) as { calibration?: unknown; behavior?: unknown; plugins?: Record<string, unknown> };
       this.engine.deps.calibrator.load(s.calibration as never);
       this.engine.deps.behavior.load(s.behavior as never);
+      for (const [k, v] of Object.entries(s.plugins ?? {})) this.pluginState.set(k, v);
       log.info(`loaded learned state from ${p}`);
     } catch (e) {
       log.warn(`could not load state ${p}: ${(e as Error).message}`);
     }
+  }
+
+  /** Save learned state shortly (debounced). */
+  persistSoon(): void {
+    this.saveStateSoon();
   }
 
   private saveStateSoon(): void {
@@ -373,16 +396,25 @@ export class Gateway extends EventEmitter {
     if (!p) return;
     mkdirSync(dirname(p), { recursive: true });
     const tmp = `${p}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ calibration: this.engine.deps.calibrator.snapshot(), behavior: this.engine.deps.behavior.snapshot() }, null, 2));
+    const plugins = this.pluginState.size ? { plugins: Object.fromEntries(this.pluginState) } : {};
+    writeFileSync(tmp, JSON.stringify({ calibration: this.engine.deps.calibrator.snapshot(), behavior: this.engine.deps.behavior.snapshot(), ...plugins }, null, 2));
     renameSync(tmp, p);
   }
 
   async close(): Promise<void> {
+    await this.plugins?.stop();
     clearInterval(this.sweeper);
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveState();
     await this.upstreams.close();
   }
+}
+
+/** Reviewers see the caller's own one-line rationale, labeled as its claim. */
+function withRationale(reasons: string[], req: CallRequest): string[] {
+  const r = req.meta?.[META_AGENT_RATIONALE];
+  if (typeof r !== "string" || !r.trim()) return reasons;
+  return [reasons[0]!, `caller's rationale: ${String(redact(r.trim())).slice(0, 300)}`, ...reasons.slice(1)];
 }
 
 function agentConfidence(req: CallRequest): number | undefined {

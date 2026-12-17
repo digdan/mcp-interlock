@@ -101,6 +101,17 @@ export interface RiskConfig {
   judge: { enabled: boolean; model: string; apiKeyEnv: string; baseUrl: string; timeoutMs: number; prior: number };
 }
 
+export interface PluginConfig {
+  /** A built-in plugin's name, or the instance name for a module plugin (defaults to the plugin's own name). */
+  name?: string;
+  /** Path (relative to this config file) or package name of a module whose default export is a plugin. */
+  module?: string;
+  enabled?: boolean;
+  /** Principal the plugin's own tool calls run as (default: the instance name). Restrict it under principals. */
+  principal?: string;
+  options?: Record<string, unknown>;
+}
+
 export interface InterlockConfig {
   mode: Mode;
   server: { name: string; namespaceTools: boolean; separator: string };
@@ -126,6 +137,7 @@ export interface InterlockConfig {
   audit: { path?: string; includeResults: boolean };
   state: { path?: string };
   risk: RiskConfig;
+  plugins: PluginConfig[];
 }
 
 export const DEFAULT_CONFIG: InterlockConfig = {
@@ -175,6 +187,7 @@ export const DEFAULT_CONFIG: InterlockConfig = {
       prior: 0.5,
     },
   },
+  plugins: [],
 };
 
 // ---- validation -------------------------------------------------------------
@@ -273,6 +286,17 @@ const schema = z
         }).partial(),
       })
       .partial(),
+    plugins: z.array(
+      z
+        .object({
+          name: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, "plugin names use lowercase letters, digits and dashes").optional(),
+          module: z.string().optional(),
+          enabled: z.boolean().optional(),
+          principal: z.string().optional(),
+          options: z.record(z.string(), z.any()).optional(),
+        })
+        .refine((p) => p.name || p.module, "a plugin needs a name (built-in) or a module"),
+    ),
   })
   .partial();
 
@@ -331,6 +355,7 @@ export function resolveConfig(raw: unknown, baseDir = process.cwd()): InterlockC
     if (u.transport === "http" && !u.url) throw new Error(`upstream ${u.name}: http transport needs a url`);
   }
   if (!cfg.principals.some((p) => p.id === cfg.stdioPrincipal)) cfg.principals.push({ id: cfg.stdioPrincipal });
+  for (const p of cfg.plugins) if (p.module && /^\.{1,2}[\\/]/.test(p.module)) p.module = resolve(baseDir, p.module);
   return cfg;
 }
 
